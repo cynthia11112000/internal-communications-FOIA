@@ -205,100 +205,93 @@ def try_pdfplumber_text(pdf_path):
 
 def parse_messages(full_text, participants):
     messages = []
-
-    # Participants
     p1 = participants[0] if len(participants) > 0 else "Person 1"
     p2 = participants[1] if len(participants) > 1 else "Person 2"
 
-    # Timestamp pattern (real message boundary)
-    TIMESTAMP_PATTERN = r'\d{1,2}[-/]\d{1,2}[-/]\d{4}\s+\d{1,2}:\d{2}:\d{2}'
+    NOISE = re.compile(
+        r'^\s*('
+        r'Source\s+Info|Source\s+file|FG\s+ProMax|sms\.db|Body\s+file|'
+        r'Participants|Participant\b|Chats?\s*\(|Native\s+Messages|'
+        r'Start\s+Time|Last\s+Activity|Number\s+of\s+attach|Account|Name[:\|]|'
+        r'Status:|Delivered|Played|Read\b|PAGE\s+\d+|'
+        r'Table:|Size:|chat-\d|0x[0-9A-Fa-f]+|'
+        r'\b000[0-9]\b|owner\b|'
+        r'These\s+details|cross-referenced|'
+        r'5\.1\.2[ei]|5\.12[ei]|512[ei]|'
+        r'\b83\d{5,}\b'
+        r')\s*',
+        re.IGNORECASE
+    )
 
-    # Split by timestamp but keep the timestamp
-    raw_parts = re.split(f'({TIMESTAMP_PATTERN})', full_text)
-
-    # Recombine timestamp + following content
-    blocks = []
-    for i in range(1, len(raw_parts), 2):
-        timestamp = raw_parts[i]
-        content = raw_parts[i + 1] if i + 1 < len(raw_parts) else ""
-        blocks.append(timestamp + content)
+    blocks = re.split(r'Source\s+Info\s*:', full_text, flags=re.IGNORECASE)
 
     for block in blocks:
         msg = {}
 
-        # Extract timestamp
-        time_match = re.search(TIMESTAMP_PATTERN, block)
+        time_match = re.search(
+            r'(\d{1,2}[-/]\d{1,2}[-/]\d{4}\s+\d{1,2}:\d{2}:\d{2})\s*A?\s*\(UTC',
+            block
+        )
+        if not time_match:
+            time_match = re.search(
+                r'(\d{1,2}[-/]\d{1,2}[-/]\d{4}\s+\d{1,2}:\d{2}:\d{2})',
+                block
+            )
         if not time_match:
             continue
 
-        msg["timestamp"] = time_match.group(0).replace("/", "-").strip()
-
-        # Detect redaction
+        msg["timestamp"] = time_match.group(1).strip().replace("/", "-")
         body_area = re.split(r'Status:', block)[0]
-        has_redaction_marker = bool(
-            re.search(r'5\.1\.2[ei]|5\.12[ei]|512[ei]', body_area, re.IGNORECASE)
-        )
-        has_real_text = bool(re.search(r'[A-Za-z]{5,}', body_area))
+        has_redaction_marker = bool(re.search(r'5\.1\.2[ei]|5\.12[ei]|512[ei]', body_area, re.IGNORECASE))
+        has_real_text = bool(re.search(r'[A-Za-z]{10,}', body_area))
         msg["redacted"] = has_redaction_marker and not has_real_text
 
-        # Determine sender (iPhone/Cellebrite logic)
-        if re.search(r'Status:\s*Sent', block, re.IGNORECASE):
+        has_owner = bool(re.search(r'\bowner\b', block, re.IGNORECASE))
+        status_sent = bool(re.search(r'Status:\s*Sent', block, re.IGNORECASE))
+
+        if has_owner and status_sent:
+            msg["from"] = p2
+            msg["to"] = p1
+        elif status_sent:
+            msg["from"] = p2
+            msg["to"] = p1
+        elif has_owner:
             msg["from"] = p1
             msg["to"] = p2
         else:
-            msg["from"] = p2
-            msg["to"] = p1
+            msg["from"] = p1
+            msg["to"] = p2
 
-        # Extract status
-        status_match = re.search(
-            r'Status:\s*(Sent|Read|Delivered)',
-            block,
-            re.IGNORECASE
-        )
+        status_match = re.search(r'Status:\s*(Sent|Read|Delivered)', block, re.IGNORECASE)
         msg["status"] = status_match.group(1).capitalize() if status_match else "?"
 
-        # Clean message body
         body_lines = []
-
         for line in block.split("\n"):
             stripped = line.strip()
-
-            if not stripped:
+            if not stripped or len(stripped) <= 2:
                 continue
-
-            # Skip metadata/noise
-            if any(keyword in stripped for keyword in [
-                "Source", "sms.db", "FG ProMax", "Table:", "Size:",
-                "Native Messages", "StartTime", "LastActivity",
-                "Numberofattachments", "Account", "Name:",
-                "Participants", "Chats", "0x"
-            ]):
+            if NOISE.search(stripped):
                 continue
-
-            # Skip timestamp-only lines
-            if re.match(TIMESTAMP_PATTERN, stripped):
+            if re.match(r'^(From|To)\s*[:\|]', stripped, re.IGNORECASE):
                 continue
-
-            # Skip Status line
-            if stripped.lower().startswith("status:"):
+            if re.match(r'^0x[0-9A-Fa-f]+', stripped):
                 continue
-
-            # Skip redaction codes
-            if re.search(r'5\.1\.2[ei]|5\.12[ei]|512[ei]', stripped, re.IGNORECASE):
+            if re.match(r'^---\s*PAGE', stripped):
                 continue
-
-            # Skip technical-only lines
+            if re.match(r'^\d{1,2}[-/]\d{1,2}[-/]\d{4}', stripped):
+                continue
             if re.match(r'^[\d\s\-/:.()UTC+]+$', stripped):
                 continue
-
             body_lines.append(stripped)
 
         body = " ".join(body_lines).strip()
-        body = re.sub(r'\s{2,}', ' ', body)
+        body = re.sub(r'\b5\.1\.2[ei]\b', '', body, flags=re.IGNORECASE)
+        body = re.sub(r'\bowner\b', '', body, flags=re.IGNORECASE)
+        body = re.sub(r'\s{2,}', ' ', body).strip()
 
         msg["body"] = body
 
-        if msg["body"] and len(msg["body"]) > 2:
+        if msg["body"] and len(msg["body"]) > 3:
             messages.append(msg)
 
     return messages
@@ -510,3 +503,4 @@ def debug_dossier_html(pid: str = Query(...)):
         }
     except Exception as e:
         return {"error": str(e)}
+
